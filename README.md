@@ -1,0 +1,1 @@
+# Klasifikasi-Sampah-dengan-ConvNeXt-Tiny
