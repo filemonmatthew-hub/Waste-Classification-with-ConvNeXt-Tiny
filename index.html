@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pilah Sampah</title>
+<style>
+:root{--bg:#f4f6f3;--card:#fff;--fg:#17211a;--mut:#5f6b62;--line:#dde3dc}
+@media(prefers-color-scheme:dark){:root{--bg:#111512;--card:#1a201b;--fg:#e9efe9;--mut:#9aa69d;--line:#2c352e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin:0 0 4px}
+p{margin:0 0 12px;color:var(--mut);font-size:14px}
+[hidden]{display:none!important}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:12px}
+#layar{position:relative;aspect-ratio:1;background:#000;border-radius:12px;overflow:hidden}
+#layar video,#layar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#kotak{position:absolute;inset:6.25%;border:3px solid #22c55e;border-radius:6px;pointer-events:none}
+#hasil{font-size:24px;font-weight:700;margin:0 0 8px}
+.baris{display:grid;grid-template-columns:100px 1fr 52px;gap:8px;align-items:center;font-size:13px}
+.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:#16a34a}
+.baris b{font-weight:400;text-align:right;font-variant-numeric:tabular-nums}
+.tombol{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+button,label.btn{font:inherit;font-weight:600;padding:11px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;flex:1;text-align:center}
+button:disabled{opacity:.45;cursor:default}
+#benar{background:#15803d;border-color:#15803d;color:#fff}
+#salah{background:#b91c1c;border-color:#b91c1c;color:#fff}
+progress{width:100%}
+</style>
+</head>
+<body>
+<main>
+  <h1>Pilah Sampah</h1>
+  <p>Arahkan sampah ke dalam kotak hijau. Hasil bisa salah. Jangan memegang jarum, benda tajam, atau limbah medis/berbahaya asli.</p>
+
+  <div class="panel" id="muat">
+    <div id="muatTeks">Memuat model...</div>
+    <progress id="prog"></progress>
+    <div id="pilihModel" hidden>
+      <p>File <b>model.onnx</b> tidak ada di sebelah halaman ini. Pilih filenya (cukup sekali, disimpan di browser ini).</p>
+      <input type="file" id="fileModel" accept=".onnx">
+    </div>
+  </div>
+
+  <div id="layar">
+    <video id="v" autoplay playsinline muted></video>
+    <img id="beku" alt="Gambar yang sedang dinilai" hidden>
+    <div id="kotak"></div>
+  </div>
+  <div class="tombol">
+    <button id="kamera">Nyalakan kamera</button>
+    <label class="btn">Pilih foto<input type="file" id="foto" accept="image/*" hidden></label>
+  </div>
+
+  <div class="panel" style="margin-top:12px">
+    <div id="hasil" aria-live="polite">Belum ada gambar</div>
+    <div id="probs"></div>
+    <div class="tombol">
+      <button id="benar" disabled>BENAR</button>
+      <button id="salah" disabled>SALAH</button>
+    </div>
+    <div id="pilih" hidden><p style="margin:10px 0 0">Kelas yang benar:</p><div class="tombol" id="kelas"></div></div>
+    <p id="status" style="margin:10px 0 0"></p>
+  </div>
+
+  <div class="panel">
+    <div>Data koreksi tersimpan: <b id="jumlah">0</b></div>
+    <p>Unduh ZIP, lalu masukkan ke Colab (Sel 11) untuk latih ulang.</p>
+    <div class="tombol">
+      <button id="unduh" disabled>Unduh ZIP</button>
+      <button id="hapus" disabled>Hapus data</button>
+    </div>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/ort.wasm.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script>
+const CLASSES = ["organik","recycle","non_recycle","medical","hazardous"];
+const AMBANG = 0.60;
+const $ = id => document.getElementById(id);
+const v = $("v");
+let sesi = null, stream = null, terakhir = null, jeda = false, foto = null, sibuk = false;
+
+/* ---------- penyimpanan di browser ---------- */
+const dbSiap = new Promise((ok, gagal) => {
+  const r = indexedDB.open("pilah-sampah", 1);
+  r.onupgradeneeded = () => { r.result.createObjectStore("koreksi", {autoIncrement: true}); r.result.createObjectStore("model"); };
+  r.onsuccess = () => ok(r.result); r.onerror = () => gagal(r.error);
+});
+async function db(store, mode, fn) {
+  const d = await dbSiap;
+  return new Promise((ok, gagal) => {
+    const t = d.transaction(store, mode), r = fn(t.objectStore(store));
+    t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => gagal(t.error);
+  });
+}
+async function hitung() {
+  try {
+    const n = await db("koreksi", "readonly", s => s.count());
+    $("jumlah").textContent = n; $("unduh").disabled = $("hapus").disabled = !n;
+  } catch (e) { $("status").textContent = "Penyimpanan browser tidak tersedia (mode privat?)."; }
+}
+
+/* ---------- model ---------- */
+async function pasangModel(buf) {
+  $("muatTeks").textContent = "Menyiapkan model...";
+  sesi = await ort.InferenceSession.create(buf, {executionProviders: ["wasm"]});
+  $("muat").hidden = true;
+  if (foto) nilai(foto);
+}
+async function ambilModel() {
+  const res = await fetch("model.onnx");
+  if (!res.ok || (res.headers.get("content-type") || "").includes("text/html")) throw new Error("tidak ada");
+  const total = +res.headers.get("content-length"), pembaca = res.body.getReader(), potongan = [];
+  let n = 0;
+  for (;;) {
+    const {done, value} = await pembaca.read();
+    if (done) break;
+    potongan.push(value); n += value.length;
+    if (total) { $("prog").max = total; $("prog").value = Math.min(n, total); }
+    $("muatTeks").textContent = `Mengunduh model... ${(n / 1048576).toFixed(0)} MB`;
+  }
+  return new Uint8Array(await new Blob(potongan).arrayBuffer());
+}
+async function mulai() {
+  hitung();
+  try { await pasangModel(await ambilModel()); return; } catch (e) { console.warn(e); }
+  try {
+    const simpanan = await db("model", "readonly", s => s.get("onnx"));
+    if (simpanan) { await pasangModel(new Uint8Array(await simpanan.arrayBuffer())); return; }
+  } catch (e) { console.warn(e); }
+  $("prog").hidden = true; $("muatTeks").textContent = "Model belum dimuat";
+  $("pilihModel").hidden = false;
+}
+$("fileModel").onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    await pasangModel(new Uint8Array(await f.arrayBuffer()));
+    db("model", "readwrite", s => s.put(f, "onnx")).catch(console.warn);
+  } catch (err) { $("muatTeks").textContent = "Model gagal dibuka: " + err.message; }
+};
+
+/* ---------- praproses: sama dengan Resize(256) + CenterCrop(224) di PIL ---------- */
+function ubahUkuran(src, sw, sh, dw, dh) {
+  const sumbu = (s, d) => {
+    const skala = s / d, lebar = Math.max(skala, 1);
+    return Array.from({length: d}, (_, i) => {
+      const c = (i + .5) * skala, a = Math.max(0, Math.floor(c - lebar + .5)), b = Math.min(s, Math.floor(c + lebar + .5));
+      const w = []; let jml = 0;
+      for (let j = a; j < b; j++) { const x = Math.max(0, 1 - Math.abs((j - c + .5) / lebar)); w.push(x); jml += x; }
+      return {a, w: w.map(x => x / jml)};
+    });
+  };
+  const kx = sumbu(sw, dw), ky = sumbu(sh, dh), tmp = new Float32Array(dw * sh * 3), out = new Uint8ClampedArray(dw * dh * 3);
+  for (let y = 0; y < sh; y++) for (let x = 0; x < dw; x++) for (let c = 0; c < 3; c++) {
+    let s = 0; const k = kx[x];
+    for (let j = 0; j < k.w.length; j++) s += src[(y * sw + k.a + j) * 4 + c] * k.w[j];
+    tmp[(y * dw + x) * 3 + c] = Math.round(s);
+  }
+  for (let y = 0; y < dh; y++) for (let x = 0; x < dw; x++) for (let c = 0; c < 3; c++) {
+    let s = 0; const k = ky[y];
+    for (let j = 0; j < k.w.length; j++) s += tmp[((k.a + j) * dw + x) * 3 + c] * k.w[j];
+    out[(y * dw + x) * 3 + c] = s;
+  }
+  return out;
+}
+function keTensor(kanvas) {
+  const w = kanvas.width, h = kanvas.height;
+  const skala = 256 / Math.min(w, h);
+  const nw = w <= h ? 256 : Math.floor(w * skala), nh = h < w ? 256 : Math.floor(h * skala);
+  const px = ubahUkuran(kanvas.getContext("2d").getImageData(0, 0, w, h).data, w, h, nw, nh);
+  const x0 = Math.round((nw - 224) / 2), y0 = Math.round((nh - 224) / 2), t = new Float32Array(3 * 224 * 224);
+  for (let y = 0; y < 224; y++) for (let x = 0; x < 224; x++) for (let c = 0; c < 3; c++)
+    t[c * 50176 + y * 224 + x] = px[((y + y0) * nw + x + x0) * 3 + c] / 255;
+  return new ort.Tensor("float32", t, [1, 3, 224, 224]);
+}
+
+/* ---------- prediksi ---------- */
+CLASSES.forEach(c => {
+  $("probs").insertAdjacentHTML("beforeend", `<div class="baris"><span>${c}</span><div class="bar"><i id="i_${c}"></i></div><b id="b_${c}">-</b></div>`);
+});
+function kosongkan() {
+  CLASSES.forEach(c => { $("i_" + c).style.width = 0; $("b_" + c).textContent = "-"; });
+}
+async function nilai(kanvas) {
+  if (sibuk) return;
+  if (!sesi) { terakhir = {kanvas, pred: ""}; $("salah").textContent = "BERI LABEL"; $("salah").disabled = false; return; }
+  sibuk = true;
+  try {
+    const out = await sesi.run({gambar: keTensor(kanvas)});
+    if (stream && jeda) return;
+    if (!stream && kanvas !== foto) return;
+    const p = Array.from(out.probs.data), i = p.indexOf(Math.max(...p));
+    terakhir = {kanvas, pred: CLASSES[i]};
+    $("hasil").textContent = `${p[i] >= AMBANG ? "" : "Tidak yakin: "}${CLASSES[i].toUpperCase()} (${(p[i] * 100).toFixed(1)}%)`;
+    CLASSES.forEach((c, k) => { $("i_" + c).style.width = p[k] * 100 + "%"; $("b_" + c).textContent = (p[k] * 100).toFixed(1) + "%"; });
+    $("salah").textContent = "SALAH"; $("benar").disabled = $("salah").disabled = false;
+  } catch (e) { $("status").textContent = "Error: " + e.message; }
+  finally { sibuk = false; }
+}
+function potong(sumber, sw, sh, sisi) {
+  const k = document.createElement("canvas"); k.width = k.height = 384;
+  k.getContext("2d").drawImage(sumber, (sw - sisi) / 2, (sh - sisi) / 2, sisi, sisi, 0, 0, 384, 384);
+  return k;
+}
+async function putaran(s) {
+  while (stream === s) {
+    if (!jeda && v.videoWidth && !document.hidden)
+      await nilai(potong(v, v.videoWidth, v.videoHeight, Math.min(v.videoWidth, v.videoHeight) * .875));
+    await new Promise(r => setTimeout(r, 500));
+  }
+}
+
+/* ---------- kamera dan foto ---------- */
+function reset() {
+  jeda = false; terakhir = null; $("beku").hidden = true; $("pilih").hidden = true;
+  $("benar").disabled = $("salah").disabled = true;
+}
+function matikan() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; v.srcObject = null; $("kamera").textContent = "Nyalakan kamera";
+}
+$("kamera").onclick = async () => {
+  if (stream) { matikan(); reset(); kosongkan(); $("hasil").textContent = "Kamera mati"; return; }
+  $("kamera").disabled = true;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({video: {facingMode: "environment"}});
+    reset(); foto = null; stream = s; v.srcObject = s; await v.play();
+    $("kotak").hidden = false; $("kamera").textContent = "Matikan kamera"; $("status").textContent = "";
+    $("hasil").textContent = sesi ? "Menilai..." : "Mode kumpul data (model belum dimuat)";
+    putaran(s);
+  } catch (e) { matikan(); $("status").textContent = "Kamera gagal: " + e.message; }
+  finally { $("kamera").disabled = false; }
+};
+$("foto").onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  try {
+    const bm = await createImageBitmap(f, {imageOrientation: "from-image"});
+    matikan(); reset(); kosongkan();
+    foto = potong(bm, bm.width, bm.height, Math.min(bm.width, bm.height));
+    $("beku").src = foto.toDataURL("image/jpeg", .92); $("beku").hidden = false; $("kotak").hidden = true;
+    $("hasil").textContent = sesi ? "Menilai..." : "Beri label untuk foto ini";
+    $("status").textContent = "";
+    nilai(foto);
+  } catch (err) { $("status").textContent = "Foto tidak bisa dibuka: " + err.message; }
+};
+
+/* ---------- koreksi ---------- */
+function bekukan() {
+  jeda = true;
+  $("beku").src = terakhir.kanvas.toDataURL("image/jpeg", .92); $("beku").hidden = false;
+}
+function lanjut() {
+  $("pilih").hidden = true;
+  if (stream) { jeda = false; $("beku").hidden = true; }
+}
+async function simpan(data, label) {
+  $("benar").disabled = $("salah").disabled = true;
+  try {
+    const gambar = await new Promise(r => data.kanvas.toBlob(r, "image/jpeg", .95));
+    await db("koreksi", "readwrite", s => s.add({gambar, prediksi: data.pred, label, waktu: Date.now()}));
+    $("status").textContent = `Tersimpan sebagai ${label}.`;
+  } catch (e) { $("status").textContent = "Gagal menyimpan: " + (e && e.message); }
+  await hitung(); lanjut();
+}
+$("benar").onclick = () => { if (terakhir && terakhir.pred) { const d = terakhir; bekukan(); simpan(d, d.pred); } };
+$("salah").onclick = () => { if (terakhir) { bekukan(); $("pilih").hidden = false; } };
+CLASSES.concat("Batal").forEach(c => {
+  const b = document.createElement("button");
+  b.textContent = c;
+  b.onclick = () => { if (c === "Batal") lanjut(); else { $("pilih").hidden = true; simpan(terakhir, c); } };
+  $("kelas").appendChild(b);
+});
+
+$("unduh").onclick = async () => {
+  const data = await db("koreksi", "readonly", s => s.getAll()), zip = new JSZip(), log = ["waktu,file,prediksi,label_benar"];
+  data.forEach((d, i) => {
+    const nama = `fb_${d.waktu}_${i}.jpg`;
+    zip.file(`${d.label}/${nama}`, d.gambar);
+    log.push(`${new Date(d.waktu).toISOString()},${nama},${d.prediksi},${d.label}`);
+  });
+  zip.file("log_koreksi.csv", log.join("\n") + "\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await zip.generateAsync({type: "blob"}));
+  a.download = "koreksi_sampah.zip"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+};
+$("hapus").onclick = async () => {
+  if (!confirm("Hapus semua data koreksi di browser ini? Pastikan ZIP sudah diunduh.")) return;
+  await db("koreksi", "readwrite", s => s.clear()); hitung();
+};
+
+if (window.ort) mulai();
+else $("muatTeks").textContent = "Gagal memuat library. Cek koneksi internet lalu muat ulang.";
+</script>
+</body>
+</html>
